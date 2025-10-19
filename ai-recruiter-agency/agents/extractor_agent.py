@@ -1,6 +1,8 @@
 from typing import Dict, Any
 from pdfminer.high_level import extract_text # pip install pdfminer.six
 from .base_agent import BaseAgent
+import json
+import re
 
 class ExtractorAgent(BaseAgent):
     def __init__(self):
@@ -24,7 +26,115 @@ class ExtractorAgent(BaseAgent):
             raw_text = resume_data.get("text", "")
 
         # Get structured information from Ollama
-        extracted_info = self._query_ollama(raw_text)
+        extracted_raw = self._query_ollama(raw_text)
+
+        # Try to parse JSON out of the model response
+        extracted_info = {"skills": [], "experience": [], "education": {}}
+        try:
+            # If response is already a dict-like string, normalize quotes
+            if isinstance(extracted_raw, str):
+                # attempt to find JSON substring
+                start = extracted_raw.find("{")
+                end = extracted_raw.rfind("}")
+                if start != -1 and end != -1:
+                    json_str = extracted_raw[start:end+1]
+                    extracted_info = json.loads(json_str)
+                else:
+                    # leave extracted_info as default and fallback later
+                    extracted_info = extracted_info
+            elif isinstance(extracted_raw, dict):
+                extracted_info = extracted_raw
+            else:
+                extracted_info = extracted_info
+        except Exception:
+            # parsing failed; leave extracted_info default and fallback below
+            extracted_info = extracted_info
+
+        # Normalize structured output keys and ensure they exist
+        if not isinstance(extracted_info, dict):
+            extracted_info = {"skills": [], "experience": [], "education": {}}
+
+        # If skills missing or empty, run a regex-based fallback on raw_text
+        skills = []
+        try:
+            skills = extracted_info.get("skills") or []
+        except Exception:
+            skills = []
+
+        if not isinstance(skills, list):
+            # sometimes skills may be a string; try to split
+            if isinstance(skills, str):
+                skills = [s.strip() for s in re.split(r",|;|\\n", skills) if s.strip()]
+            else:
+                skills = []
+
+        if not skills:
+            # Final fallback: multi-stage skill extraction from raw_text
+            found = set()
+
+            # 1) Look for an explicit 'Skills' section and split common separators
+            skills_section = None
+            m = re.search(r"(?ims)^(skills?)\s*[:\-]?\s*(.+?)(?:\n\s*\n|\n[A-Z][a-zA-Z\s]{0,40}:|\Z)", raw_text)
+            if m:
+                skills_section = m.group(2).strip()
+                # Split on commas, semicolons, newlines, bullets
+                tokens = re.split(r",|;|\n|\u2022|\u2023|\-|\*|•", skills_section)
+                for tok in tokens:
+                    t = tok.strip()
+                    if t:
+                        found.add(t)
+
+            # 2) If skills_section not found or found empty, scan for common skill tokens
+            if not found:
+                vocab = [
+                    "python", "java", "c\+\+", "c#", "javascript", "typescript",
+                    "sql", "postgresql", "mysql", "mongodb", "redis", "nosql",
+                    "aws", "azure", "gcp", "docker", "kubernetes", "terraform",
+                    "pandas", "numpy", "scikit-learn", "sklearn", "tensorflow", "pytorch",
+                    "spark", "hadoop", "tableau", "powerbi", "excel", "r", "matlab",
+                    "react", "vue", "angular", "node", "django", "flask", "fastapi",
+                    "rest", "graphql", "microservices", "ci/cd", "github actions",
+                    "linux", "bash", "windows",
+                ]
+
+                # Search for vocab tokens (case-insensitive). Normalize common forms.
+                for term in vocab:
+                    # prepare regex-safe term
+                    escaped = re.escape(term)
+                    pattern = r"\b" + escaped + r"\b"
+                    if re.search(pattern, raw_text, re.I):
+                        norm = term
+                        # Normalizations
+                        if norm in ("r",):
+                            norm = "R"
+                        elif norm == "c\\+\\+":
+                            norm = "C++"
+                        elif norm == "c#":
+                            norm = "C#"
+                        elif norm in ("aws", "gcp", "azure"): 
+                            norm = norm.upper()
+                        elif norm in ("sql",):
+                            norm = "SQL"
+                        elif norm == "ci/cd":
+                            norm = "CI/CD"
+
+                        found.add(norm)
+
+            # 3) As an additional heuristic, pick capitalized tokens that look like tech (e.g., React, Django)
+            if not found:
+                for tok in re.findall(r"\b([A-Z][a-zA-Z0-9\+#\.]{1,30})\b", raw_text):
+                    if len(tok) > 1 and len(tok) < 40:
+                        # filter out common words that are likely not skills
+                        if tok.lower() not in ("the", "and", "for", "with", "from"):
+                            found.add(tok)
+
+            # Final normalization and sorting
+            skills = sorted({s.strip() for s in found if s and len(s) < 60})
+
+        # Ensure the extracted_info contains normalized keys
+        extracted_info.setdefault("experience", extracted_info.get("experience", []))
+        extracted_info.setdefault("education", extracted_info.get("education", {}))
+        extracted_info["skills"] = skills
 
         return {
             "raw_text": raw_text,

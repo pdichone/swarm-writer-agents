@@ -2,8 +2,11 @@
 import streamlit as st
 import asyncio
 import os
+import json
+import re
 from datetime import datetime
 from pathlib import Path
+import ollama
 from streamlit_option_menu import option_menu
 from agents.orchestrator import OrchestratorAgent
 from utils.logger import setup_logger
@@ -82,6 +85,235 @@ def save_uploaded_file(uploaded_file) -> str:
         raise
 
 
+def _extract_message_text(report) -> str:
+    """Normalize different model response shapes into plain text."""
+    # If dict-like response from model
+    if isinstance(report, dict):
+        if "message" in report and "content" in report["message"]:
+            text = report["message"]["content"]
+            return _unescape_text(text)
+        if "content" in report:
+            text = report["content"]
+            return _unescape_text(text)
+        try:
+            return json.dumps(report, indent=2)
+        except Exception:
+            return str(report)
+
+    # If it's a string containing a Message(...) representation,
+    # try to extract the inner content=... value and unescape sequences
+    if isinstance(report, str):
+        m = re.search(r"content=(?P<q>[\'\"])(?P<text>.*?)(?P=q)(?:,\s*thinking|\)\s*$)", report, re.S)
+        if m:
+            text = m.group("text").strip()
+        else:
+            text = report
+
+        return _unescape_text(text)
+
+
+def _unescape_text(text: str) -> str:
+    """Safely unescape common escape sequences in model output.
+
+    Handles cases where the model returned a JSON/string with literal
+    backslash escapes (e.g. "\n" in the text). Attempts a few
+    passes of unicode_escape decoding and literal replace to handle
+    double-escaped inputs.
+    """
+    if not isinstance(text, str):
+        try:
+            text = str(text)
+        except Exception:
+            return ""
+
+    out = text
+    # If the text contains explicit literal backslash sequences, unescape them.
+    for _ in range(3):
+        if "\\n" in out or "\\t" in out or "\\u" in out:
+            # First, replace common visible escapes
+            out = out.replace("\\n", "\n").replace("\\t", "\t")
+            try:
+                out = bytes(out, "utf-8").decode("unicode_escape")
+            except Exception:
+                # If decoding fails, stop attempting further unicode escapes
+                break
+        else:
+            break
+
+    # Trim and return
+    return out.strip()
+
+    return str(report)
+
+
+def _summarize_for_ui(text: str, max_bullets: int = 5) -> str:
+    """Create a concise, user-friendly summary from model text.
+
+    Heuristics used:
+    - Split by double-newline paragraphs and pick numbered or titled sections as bullets.
+    - If no structured sections found, take the first 2-3 sentences as summary.
+    """
+    if not text:
+        return "No screening information available."
+
+    # Normalize whitespace
+    text = text.strip()
+
+    # Split into paragraphs
+    paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+
+    bullets = []
+    for p in paras:
+        # Prefer numbered items and short headings
+        if re.match(r"^\d+\.", p) or re.match(r"^[A-Z][A-Za-z\s]{2,30}:$", p.splitlines()[0] + ("" if len(p.splitlines())==1 else "")):
+            first_line = p.splitlines()[0]
+            bullets.append(first_line)
+        else:
+            # If paragraph looks like a short list or starts with a dash or star
+            if p.startswith("-") or p.startswith("*") or len(p.splitlines()) <= 2:
+                first_line = p.splitlines()[0]
+                bullets.append(first_line)
+
+        if len(bullets) >= max_bullets:
+            break
+
+    if bullets:
+        return "\n" + "\n".join([f"- {b}" for b in bullets[:max_bullets]])
+
+    # Fallback: take first 2 sentences
+    sents = re.split(r"(?<=[.!?])\s+", text)
+    short = " ".join(sents[:3])
+    return short
+
+
+def _model_summarize(text: str, max_bullets: int = 3) -> str:
+    """Ask the local Ollama model to create a concise bullet summary.
+
+    Returns the model's text or an error message on failure.
+    """
+    if not text:
+        return "No text to summarize."
+
+    prompt = (
+        f"You are a helpful assistant for hiring managers.\n"
+        f"Summarize the following screening/report text into {max_bullets} concise bullet points. "
+        "Keep each bullet action-oriented and short. Return ONLY the bullets.\n\n"
+        f"Text:\n{text}"
+    )
+
+    try:
+        resp = ollama.chat(
+            model="llama3.2",
+            messages=[{"role": "user", "content": prompt}],
+        )
+        return _extract_message_text(resp)
+    except Exception as e:
+        return f"Model summarization failed: {e}"
+
+
+def _parse_into_sections(text: str):
+    """Split a free-form report into (header, body) sections.
+
+    Heuristics:
+    - Split on two-or-more newlines into blocks
+    - If the first line of a block matches a known header (like 'Summary', 'Next Steps'), treat it as the header
+    - Otherwise the block becomes an unnamed body section
+    Returns a list of (header_or_None, body_text)
+    """
+    if not text:
+        return []
+
+    blocks = [b.strip() for b in re.split(r"\n\s*\n+", text) if b.strip()]
+    known_heads = [
+        "summary",
+        "recommendation",
+        "next steps",
+        "rating breakdown",
+        "conclusion",
+        "additional comments",
+        "screening report details",
+        "qualification alignment",
+        "experience relevance",
+        "key takeaways",
+        "submission status",
+    ]
+
+    sections = []
+    for b in blocks:
+        first = b.splitlines()[0].strip()
+        header = None
+        for h in known_heads:
+            if re.match(rf"(?i)^{re.escape(h)}\b", first):
+                header = first
+                body = "\n".join(b.splitlines()[1:]).strip()
+                break
+
+        if header is None:
+            # If block starts with a short capitalized word that looks like a header, use it
+            if re.match(r"^[A-Z][A-Za-z\s\-]{1,40}$", first) and len(first.split()) <= 4:
+                header = first
+                body = "\n".join(b.splitlines()[1:]).strip()
+            else:
+                header = None
+                body = b
+
+        sections.append((header, body))
+
+    return sections
+
+
+def _render_sections_to_streamlit(sections):
+    """Render parsed (header, body) sections into Streamlit with nice formatting."""
+    if not sections:
+        st.markdown("No detailed report available.")
+        return
+
+    for header, body in sections:
+        # Sanitize header: remove surrounding markdown bold/asterisks and trailing colons
+        if header:
+            # remove **bold** markers and any leading/trailing asterisks
+            hdr = re.sub(r"\*\*(.*?)\*\*", r"\1", header)
+            hdr = re.sub(r"^\*+|\*+$", "", hdr).strip()
+            hdr = hdr.rstrip(":")
+            # Render as subheader
+            st.subheader(hdr)
+
+        if not body:
+            continue
+
+        # Normalize common list markers in the body: convert '* ' to '- ' so markdown renders lists
+        body = re.sub(r"(?m)^\s*\*\s+", "- ", body)
+
+        # Break body lines
+        lines = [l.rstrip() for l in re.split(r"\n", body) if l.strip()]
+
+        # If lines look like a rating breakdown (contain ':' and '%'), format as bold key: value
+        if all((":" in l or re.search(r"\d+%", l)) for l in lines) and len(lines) <= 12:
+            for l in lines:
+                if ":" in l:
+                    k, v = l.split(":", 1)
+                    st.markdown(f"- **{k.strip()}:** {v.strip()}")
+                else:
+                    st.markdown(f"- {l}")
+
+        # Numbered or bulleted lists
+        elif any(re.match(r"^\d+[\.)]\s+", l) or re.match(r"^[-\u2022]", l) for l in lines):
+            for l in lines:
+                clean = re.sub(r"^\d+[\.)]\s*", "", l)
+                clean = re.sub(r"^[-\u2022]\s*", "", clean)
+                # Use st.markdown so nested markdown (bold) in the list items is rendered
+                st.markdown(f"- {clean}")
+
+        # Short multiple-line paragraphs -> render as bullets for readability
+        elif len(lines) > 1 and all(len(l) < 150 for l in lines):
+            for l in lines:
+                st.markdown(f"- {l}")
+
+        else:
+            # Render full paragraph using markdown so **bold** is interpreted
+            st.markdown(body)
+
+
 def main():
     # Sidebar navigation
     with st.sidebar:
@@ -143,7 +375,46 @@ def main():
 
                         with tab1:
                             st.subheader("Skills Analysis")
-                            st.write(result["analysis_results"]["skills_analysis"])
+                            # Render a user-friendly summary instead of raw JSON
+                            analysis = result["analysis_results"]["skills_analysis"]
+                            def _format_analysis(a: dict) -> str:
+                                parts = []
+                                skills = a.get("technical_skills") or []
+                                years = a.get("years_of_experience")
+                                edu = a.get("education") or {}
+                                level = a.get("experience_level")
+                                achievements = a.get("key_achievements") or []
+                                domains = a.get("domain_expertise") or []
+
+                                # High-level sentence
+                                if years and years > 0:
+                                    parts.append(f"Estimated experience: {years} year{'s' if years != 1 else ''} ({level}).")
+                                else:
+                                    parts.append(f"Estimated experience: {level}.")
+
+                                # Education
+                                edu_level = edu.get("level", "Unknown")
+                                edu_field = edu.get("field", "Unknown")
+                                parts.append(f"Education: {edu_level} in {edu_field}.")
+
+                                # Skills
+                                if skills:
+                                    parts.append("Top technical skills: " + ", ".join(skills))
+                                else:
+                                    parts.append("No clear technical skills were detected in the resume.")
+
+                                # Domain expertise
+                                if domains:
+                                    parts.append("Domain expertise: " + ", ".join(domains))
+
+                                # Achievements
+                                if achievements:
+                                    parts.append("Key achievements include: " + "; ".join(achievements))
+
+                                return "\n\n".join(parts)
+
+                            user_friendly = _format_analysis(analysis)
+                            st.markdown(user_friendly)
                             st.metric(
                                 "Confidence Score",
                                 f"{result['analysis_results']['confidence_score']:.0%}",
@@ -181,14 +452,103 @@ def main():
                                 "Screening Score",
                                 f"{result['screening_results']['screening_score']}%",
                             )
-                            st.write(result["screening_results"]["screening_report"])
+
+                            # Clean and display screening report in user-friendly text.
+                            screening_report = result["screening_results"].get(
+                                "screening_report"
+                            )
+
+                            friendly_text = _extract_message_text(screening_report)
+                            # Parse into sections and render nicely
+                            sections = _parse_into_sections(friendly_text)
+                            _render_sections_to_streamlit(sections)
+
+                            # Optional model-based summarization (user opt-in)
+                            if st.checkbox("Generate concise bullets using model", key="screening_model_sum"):
+                                with st.spinner("Summarizing with model..."):
+                                    model_summary = _model_summarize(friendly_text, max_bullets=4)
+                                st.markdown("**Model summary:**")
+                                st.markdown(model_summary)
+
+                            # Provide raw debugging view in an expander
+                            with st.expander("Show raw screening report (debug)"):
+                                st.code(str(screening_report))
 
                         with tab4:
                             st.subheader("Final Recommendation")
-                            st.info(
-                                result["final_recommendation"]["final_recommendation"],
-                                icon="💡",
-                            )
+
+                            # Extract recommendation text and a numeric score if present
+                            rec = result["final_recommendation"].get("final_recommendation")
+                            rec_text = _extract_message_text(rec)
+
+                            # Try to extract an explicit numeric score from the recommendation text
+                            score_match = re.search(r"(Recommendation score|Recommendation score:|Recommendation score\s*)[:\-]?\s*(\d{1,2})\\/?100|\b(\d{1,2})/10\b", rec_text, re.I)
+                            rec_score = None
+                            if score_match:
+                                # Prefer /10 style if present
+                                if score_match.group(3):
+                                    try:
+                                        rec_score = int(score_match.group(3))
+                                    except Exception:
+                                        rec_score = None
+                                else:
+                                    try:
+                                        rec_score = int(score_match.group(2))
+                                    except Exception:
+                                        rec_score = None
+
+                            # Fallback: look for 'Recommendation score: X/10' pattern
+                            if rec_score is None:
+                                m2 = re.search(r"(\d{1,2})/10", rec_text)
+                                if m2:
+                                    try:
+                                        rec_score = int(m2.group(1))
+                                    except Exception:
+                                        rec_score = None
+
+                            # Friendly summary and sections
+                            rec_summary = _summarize_for_ui(rec_text, max_bullets=4)
+
+                            # Top-line: score badge + concise summary
+                            colA, colB = st.columns([1, 4])
+                            with colA:
+                                if rec_score is not None:
+                                    if rec_score >= 8:
+                                        badge_color = "#00c853"
+                                    elif rec_score >= 5:
+                                        badge_color = "#ffd700"
+                                    else:
+                                        badge_color = "#ff5252"
+
+                                    st.markdown(
+                                        f"<div style='display:flex;align-items:center;gap:10px'>"
+                                        f"<div style='background:{badge_color};color:#fff;padding:12px 18px;border-radius:999px;font-weight:700'>"
+                                        f"{rec_score}/10</div>"
+                                        f"</div>",
+                                        unsafe_allow_html=True,
+                                    )
+                                else:
+                                    st.markdown("**Recommendation score:** N/A")
+
+                            with colB:
+                                st.markdown("**Summary:**")
+                                st.markdown(rec_summary or "No concise recommendation available.")
+
+                            st.markdown("---")
+
+                            # Parse sections and render them cleanly
+                            sections = _parse_into_sections(rec_text)
+                            _render_sections_to_streamlit(sections)
+
+                            # Optional model summarization for the recommendation
+                            if st.checkbox("Model summarize recommendation", key="rec_model_sum"):
+                                with st.spinner("Summarizing recommendation..."):
+                                    rec_model_summary = _model_summarize(rec_text, max_bullets=4)
+                                st.markdown("**Model recommendation (bullets):**")
+                                st.markdown(rec_model_summary)
+
+                            with st.expander("Show raw recommendation (debug)"):
+                                st.code(str(rec))
 
                         # Save results
                         output_dir = Path("results")

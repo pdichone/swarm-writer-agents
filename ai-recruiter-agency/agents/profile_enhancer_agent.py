@@ -14,7 +14,7 @@ def profile_enhancer_agent_function(extracted_info: Dict[str, Any]) -> Dict[str,
 
 profile_enhancer_agent = Agent(
     name="Profile Enhancer Agent",
-    model="llama3.2",
+    model="llama3.2:latest",
     instructions="Enhance the candidate's profile based on the extracted information.",
     functions=[profile_enhancer_agent_function],
 )
