@@ -106,20 +106,43 @@ class MatcherAgent(BaseAgent):
         self, skills: List[str], experience_level: str
     ) -> List[Dict[str, Any]]:
         """Search jobs based on skills and experience level"""
-        query = """
-        SELECT * FROM jobs
-        WHERE experience_level = ?
-        AND (
-        """
-        query_conditions = []
         params = [experience_level]
 
-        # Create LIKE conditions for each skill
-        for skill in skills:
-            query_conditions.append("requirements LIKE ?")
-            params.append(f"%{skill}%")
+        # If no skills provided, only filter by experience_level
+        if not skills:
+            query = """
+            SELECT * FROM jobs
+            WHERE experience_level = ?
+            """
+        else:
+            # sanitize skills (remove problematic characters)
+            safe_skills = []
+            for s in skills:
+                if not isinstance(s, str):
+                    continue
+                s_clean = re.sub(r"[^\w\s\+\-#\.]+", " ", s).strip()
+                if s_clean:
+                    safe_skills.append(s_clean)
 
-        query += " OR ".join(query_conditions) + ")"
+            if not safe_skills:
+                query = """
+                SELECT * FROM jobs
+                WHERE experience_level = ?
+                """
+            else:
+                query = """
+                SELECT * FROM jobs
+                WHERE experience_level = ?
+                AND (
+                """
+                query_conditions = []
+
+                # Create LIKE conditions for each skill
+                for skill in safe_skills:
+                    query_conditions.append("requirements LIKE ?")
+                    params.append(f"%{skill}%")
+
+                query += " OR ".join(query_conditions) + ")"
 
         try:
             with sqlite3.connect(self.db.db_path) as conn:
@@ -138,10 +161,8 @@ class MatcherAgent(BaseAgent):
                         "experience_level": row["experience_level"],
                         "salary_range": row["salary_range"],
                         "description": row["description"],
-                        "requirements": json.loads(row["requirements"]),
-                        "benefits": (
-                            json.loads(row["benefits"]) if row["benefits"] else []
-                        ),
+                        "requirements": (json.loads(row["requirements"]) if row["requirements"] else []),
+                        "benefits": (json.loads(row["benefits"]) if row["benefits"] else []),
                     }
                     for row in rows
                 ]
